@@ -35,9 +35,11 @@ USAGE
       Multi-part print kit from a FastSurfer label map: 8 lobes, cerebellum, brainstem,
       head shell split horizontally (brain nests inside) and eyeballs. All parts share one frame.
       --deep              deep structures as extra pieces   --no-head  --no-eyes
+      --shell S           skull (cranium, no face; default) | head (skin, with face and eyes)
+      --bone-factor F     skull: tissue/bone cutoff × air threshold (2.0)
       --clearance MM      brain-to-cavity gap (default 1.0) --gap MM   part-to-part gap (0.2)
       --split MM          head cut height (patient S mm; default: brain's widest level)
-      --min-wall MM       thicken the head where thinner than this around the cavity (2.0)
+      --min-wall MM       thicken the shell where thinner than this around the cavity (3.0)
       --verbose           log eye-search candidates
   mritool face-check <dicom-dir>
       Per series: how far forward the head reaches per height (is the face/eyes present?).
@@ -247,6 +249,8 @@ case "kit":
     if flag("--deep") { o.deepStructures = true }
     if flag("--no-head") { o.head = false }
     if flag("--no-eyes") { o.eyes = false }
+    if let b = option("--bone-factor"), let f = Float(b) { o.boneFactor = f }
+    if let sh = option("--shell") { guard let st = ShellStyle(rawValue: sh) else { fail("--shell must be skull or head") }; o.shell = st }
     if let c = option("--clearance") { o.cavityClearanceMM = Float(c) ?? o.cavityClearanceMM }
     if let c = option("--gap") { o.partGapMM = Float(c) ?? o.partGapMM }
     if let c = option("--split") { o.headSplitMM = Double(c) }
@@ -378,8 +382,17 @@ case "kit-check":
     do {
         let files = try FileManager.default.contentsOfDirectory(atPath: dir).filter { $0.hasSuffix(".stl") }.sorted()
         let load = { (f: String) in try STL.read(URL(fileURLWithPath: dir).appendingPathComponent(f)) }
-        let head = try files.filter { $0.contains("head") }.map(load)
-        for f in files where !f.contains("head") {
+        let isShell = { (f: String) in f.contains("head") || f.contains("skull") }
+        let head = try files.filter(isShell).map(load)
+        // How far the shell reaches from the brain: a skull shell should stay within ~maxShell mm (no face).
+        let brainFiles = files.filter { !isShell($0) && !$0.contains("eye") }
+        let bv = try brainFiles.map(load).flatMap { m in Swift.stride(from: 0, to: m.vertices.count, by: max(1, m.vertices.count / 1500)).map { m.vertices[$0] } }
+        for (f, m) in zip(files.filter(isShell), head) where !bv.isEmpty {
+            let probe = Swift.stride(from: 0, to: m.vertices.count, by: max(1, m.vertices.count / 1500)).map { m.vertices[$0] }
+            let d = probe.map { p in bv.map { simd_length($0 - p) }.min()! }.sorted()
+            print(String(format: "%@: distance from brain surface p50 %.1f, p99 %.1f, max %.1f mm", f, d[d.count / 2], d[d.count * 99 / 100], d.last!))
+        }
+        for f in files where !isShell(f) {
             let m = try load(f)
             let sample = Swift.stride(from: 0, to: m.vertices.count, by: max(1, m.vertices.count / 300)).map { m.vertices[$0] }
             let inside = sample.filter { p in head.contains { MeshOps.contains($0, p) } }.count

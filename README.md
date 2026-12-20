@@ -2,7 +2,7 @@
 
 A small native macOS app (SwiftUI + AppKit) for browsing DICOM MRI studies, plus a 3D-print model
 generator. You can turn a 3D brain scan into a watertight STL, or into a **multi-part print kit**:
-anatomical brain lobes that fit together inside a hollow head that splits in two.
+anatomical brain lobes that fit together inside a skull (or whole head) that splits in two.
 
 ![MRI Viewer showing the built-in synthetic phantom](docs/screenshot-phantom.png)
 ![Print kit of the synthetic phantom, exploded view](docs/kit-phantom.png)
@@ -24,8 +24,8 @@ scan data.*
   slices and a model-mask overlay after generation, a shaded 3D preview, and export to binary STL in
   millimetres, sitting on z = 0.
 - **Print kit** (see below): brain lobes, cerebellum, brainstem and optional deep structures from a
-  FastSurfer segmentation, plus a hollow head split horizontally, with eyeballs when the scan
-  includes the face.
+  FastSurfer segmentation, nesting in a split **skull** shell (no face) or a split head shell
+  (skin, with face and eyeballs).
 - Smooth surfaces: the surface follows the scan's own intensity edge (sub-voxel), not the blocky
   segmentation mask. The segmentation only decides *what* is included.
 - Meshes are closed 2-manifolds (marching tetrahedra on a padded field), cleaned of floating debris,
@@ -77,7 +77,7 @@ cross-section falls below 5 % of its maximum, which also gives the print a flat 
 morphological skull strip, not a research-grade segmentation. Check the overlay and adjust the
 threshold or detach radius if bits of dura or eye are included.
 
-## Print kit: brain regions that fit inside a split head
+## Print kit: brain regions that fit inside a split skull
 
 1. **Segment the brain** with [FastSurfer](https://github.com/Deep-MI/FastSurfer), an open-source
    (Apache-2.0) deep-learning segmenter that runs locally on Apple silicon.
@@ -90,12 +90,14 @@ threshold or detach radius if bits of dura or eye are included.
    - Any FreeSurfer-style `aparc.DKTatlas+aseg` label map (`.mgz`/`.nii`) also works through
      **Load Labels…**.
 2. Check the **Regions** overlay on the slices, then **Generate Kit**. The preview has an
-   exploded-view slider and a see-through head.
+   exploded-view slider and a see-through shell.
 3. **Export Kit…** writes one STL per part plus `kit.txt` (sizes, volumes, checks). All parts share
    one coordinate frame, so importing them together in a slicer shows the assembled model.
 
-CLI equivalent: `mritool kit <dicom-dir> labels.mgz <out-dir>` (`--deep`, `--no-eyes`,
-`--clearance`, `--gap`, `--split`, `--min-wall`).
+CLI equivalent: `mritool kit <dicom-dir> labels.mgz <out-dir>` (`--shell skull|head`, `--deep`,
+`--no-head`, `--no-eyes`, `--clearance`, `--gap`, `--split`, `--min-wall`, `--bone-factor`).
+`mritool kit-check <kit-dir>` confirms that no part intersects the shell, reports how far the shell
+reaches from the brain, and checks that each eye socket opens to the front.
 
 The parts:
 
@@ -104,18 +106,26 @@ The parts:
 | left/right frontal, parietal, temporal, occipital | DKT cortical parcels per lobe (cingulate split front/back, insula with temporal); white matter is assigned to the nearest lobe in the same hemisphere |
 | cerebellum, brainstem | aseg cerebellum; brainstem + ventral diencephalon, cord trimmed for a flat base |
 | deep pieces (optional) | basal ganglia + thalamus, hippocampus + amygdala (per side), ventricle cast |
-| head top / head bottom | skin surface minus a cavity matching the brain (+1 mm clearance), cut at the brain's widest level so the brain drops into the bowl; walls are thickened to ≥ 2 mm |
-| eyes (optional) | detected vitreous/orbital-fat spheres, with sockets that open to the front |
+| skull top / skull bottom (default) | the cranium: skull envelope from the scan minus a cavity matching the brain (+1 mm clearance), kept only within 12 mm of the brain so the face is never included; foramen-magnum opening under the brainstem; eye sockets carved as dents; walls ≥ 3 mm; cut at the brain's widest level so the brain drops into the bowl |
+| head top / head bottom (`--shell head`) | the skin surface instead, face included, same cavity and cut |
+| eyes (head shell only) | detected vitreous/orbital-fat spheres, with sockets that open to the front |
 
 Neighbouring brain parts are separated by a 0.2 mm gap. The outer brain surface follows the scan
 intensity, and the cuts between parts follow the segmentation.
 
+- **Skull from a T1 scan:** cortical bone has almost no signal, so it's the dark band between the
+  bright scalp and the brain. The scalp is found by flooding inward from the skin through soft tissue
+  (brighter than `--bone-factor` × the air/tissue threshold) until bone stops it; what's left is the
+  skull envelope. CSF is dark too, so the envelope includes it: the shell is bone + CSF thick. Bone
+  and CSF can't be told apart on T1, and children's vault bone is thin, so over the top of the head
+  the shape mostly follows the brain. The skull base, orbital roofs and occiput carry the scan's own
+  shape.
 - **Eyeballs** are found as dark, uniform, round vitreous cupped by brighter orbital tissue, clear of
   the brain. Candidate pairs are then verified by fitting spheres to the vitreous boundary. Nothing
   assumes adult anatomy: children's globes are smaller and closer together, and their face barely
   protrudes in front of the brain. If no pair fits cleanly (for example, the scan was defaced), the
-  eyes are skipped rather than guessed. `mritool kit-check <kit-dir>` confirms that no part intersects
-  the head and that each eye socket opens to the front.
+  eyes are skipped rather than guessed. In skull mode they're only used to carve the orbits (vitreous
+  is dark like bone and would otherwise show as lumps).
 - **Undercuts:** `kit.txt` reports any cavity volume that a straight vertical lift can't reach. The
   temporal lobes usually tuck under the bowl's rim, but since the brain comes out in pieces, each
   part can be angled in.
@@ -156,7 +166,7 @@ matter, ventricles and an orientation marker) that can be written as uncompresse
   - Brain mode on a noisy phantom: volume within 5 % of the analytic value.
   - The intensity-guided surface is measurably less stepped than the mask surface.
   - Print kit on the phantom: every part watertight, no overlaps, eyes within 2 mm of the truth, and
-    no brain vertex inside the head shell.
+    no brain vertex inside the head shell; the skull shell stays within reach of the brain (no face).
   - NIfTI and MGZ (gzip, FreeSurfer LIA geometry) round-trips.
 - `mritool label-check <dir> <labels>` measures how well a label map aligns with the scan: Dice
   overlap and centroid offset against the intensity-based brain mask.

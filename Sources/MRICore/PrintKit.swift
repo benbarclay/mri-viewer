@@ -1,17 +1,31 @@
 import Foundation
 import simd
 
+public enum ShellStyle: String, CaseIterable, Equatable {
+    /// Cranium (vault + skull base) from the scan; no face.
+    case skull
+    /// Skin surface of the whole head, face included.
+    case head
+}
+
 public struct KitOptions: Equatable {
+    /// What the brain nests in.
+    public var shell: ShellStyle = .skull
+    /// Skull mode: keep only material within this distance of the brain cavity (excludes the face).
+    public var maxShellMM: Float = 12
+    /// Skull mode: soft tissue is anything brighter than this × the air/tissue threshold; bone is darker.
+    /// 2.0 sits between the dark bone band (median ≈ 1.4×) and scalp/muscle/fat (≥ 2.7×) on T1 MPRAGE.
+    public var boneFactor: Float = 2.0
     /// Print deep structures (basal ganglia/thalamus, hippocampus/amygdala, ventricles) as separate pieces.
     public var deepStructures = false
     /// Include the head shell (split horizontally) that the brain nests inside.
     public var head = true
-    /// Include eyeballs as separate pieces sitting in front-opening sockets of the head.
+    /// Include eyeballs as separate pieces sitting in front-opening sockets of the head (head shell only).
     public var eyes = true
     /// Gap between the brain and the head cavity (mm), so the pieces drop in after printing.
     public var cavityClearanceMM: Float = 1.0
     /// Minimum head wall around the cavity (mm): the outer surface is pushed out where it's thinner.
-    public var minWallMM: Float = 2.0
+    public var minWallMM: Float = 3.0
     /// Log eye-search candidates (positions relative to the brain) for troubleshooting.
     public var verbose = false
     /// Gap between neighbouring brain parts and between the two head halves (mm).
@@ -122,15 +136,68 @@ public enum PrintKit {
 
             var shell = [Float](repeating: 0, count: g.count)
             var thickened = 0
-            for i in 0 ..< g.count {
-                // Outer surface = skin, pushed outward where it would leave less than minWall around the cavity.
-                let outerSkin = max(headField[i], cavity[i] + o.minWallMM)
-                if headField[i] <= 0 && outerSkin > 0 { thickened += 1 }
-                shell[i] = min(outerSkin, -cavity[i])
+            let skull = o.shell == .skull
+            if skull {
+                // Cranium: skull envelope from the scan, trimmed to the brain's neighbourhood (no face),
+                // with a foramen-magnum opening below the brainstem.
+                if ProcessInfo.processInfo.environment["MRI_SKULL_DEBUG"] != nil {
+                    for el in [35.0, 0.0] {
+                        step("skull rays, elevation ≥ \(Int(el))°:")
+                        SkullShell.rayStats(v, raw: v.data, headMask: headMask, cavity: cavity, airThreshold: auto.head, minElevationDeg: el).forEach { step("  " + $0) }
+                    }
+                }
+                let sk = SkullShell.outerSkull(v, raw: v.data, headMask: headMask, cavity: cavity, airThreshold: auto.head, boneFactor: o.boneFactor)
+                sk.log.forEach(step)
+                let env = Fields.smoothMaskField(sk.outerMask, g, blurMM: 1.2)
+                let w = SkullShell.wallStats(envelope: sk.outerMask, cavity: cavity, g, maxShellMM: o.maxShellMM)
+                step(String(format: "skull envelope distance from cavity (bone + CSF): 5th pct %.1f, median %.1f, 95th pct %.1f mm", w.p5, w.median, w.p95))
+                let foramen = foramenMagnum(brain: solid, v)
+                // Eyeballs are dark on T1 like bone, so without this they'd show up as lumps on the skull base.
+                // Carve them out (+1.5 mm) so the orbits become sockets.
+                var elog: [String] = []
+                let orbitEyes = EyeFinder.find(v, smoothed: s, head: headMask, brain: brain, darkThreshold: tBrain, verbose: false, log: &elog)
+                step(orbitEyes.count == 2 ? "skull: eyeballs carved out of the orbits" : "skull: eyeballs not found; orbits left as scanned")
+                if let f = foramen { step(String(format: "foramen magnum opening: radius %.0f mm below S %.0f mm", f.radius, f.topZ)) }
+                for z in 0 ..< v.nz { for y in 0 ..< v.ny { for x in 0 ..< v.nx {
+                    let i = v.index(x, y, z)
+                    let p = v.patient(SIMD3(Double(x), Double(y), Double(z)))
+                    var eyeHole = -Float.greatestFiniteMagnitude
+                    for e in orbitEyes where orbitEyes.count == 2 { eyeHole = max(eyeHole, Float(e.radius + 1.5 - simd_length(p - e.center))) }
+                    let outerSkull = max(min(env[i], cavity[i] + o.maxShellMM), cavity[i] + o.minWallMM)
+                    if min(env[i], cavity[i] + o.maxShellMM) <= 0 && outerSkull > 0 { thickened += 1 }
+                    // Eye sockets are dents, never windows: a minWall layer around the cavity always remains
+                    // (that's the orbital roof). Only the foramen magnum opens into the cavity.
+                    let wall = min(cavity[i] + o.minWallMM, -cavity[i])
+                    var v0 = max(min(outerSkull, -cavity[i], -eyeHole), wall)
+                    if let f = foramen {
+                        let lateral = simd_length(SIMD2(p.x - f.center.x, p.y - f.center.y))
+                        v0 = min(v0, -Float(min(f.radius - lateral, f.topZ - p.z)))
+                    }
+                    shell[i] = v0
+                } } }
+            } else {
+                for i in 0 ..< g.count {
+                    // Outer surface = skin, pushed outward where it would leave less than minWall around the cavity.
+                    let outerSkin = max(headField[i], cavity[i] + o.minWallMM)
+                    if headField[i] <= 0 && outerSkin > 0 { thickened += 1 }
+                    shell[i] = min(outerSkin, -cavity[i])
+                }
             }
-            step(String(format: "head wall thickened to ≥ %.1f mm: %.1f mL added", o.minWallMM, Double(thickened) * g.voxelVolume / 1000))
+            if skull, let probe = ProcessInfo.processInfo.environment["MRI_SKULL_PROBE"] {
+                for item in probe.split(separator: ";") {
+                    let f = item.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+                    guard f.count == 3 else { continue }
+                    let q = v.voxel(SIMD3(f[0], f[1], f[2]))
+                    let x = Int(q.x.rounded()), y = Int(q.y.rounded()), z = Int(q.z.rounded())
+                    guard x >= 0, y >= 0, z >= 0, x < v.nx, y < v.ny, z < v.nz else { continue }
+                    let i = v.index(x, y, z)
+                    step(String(format: "skull probe LPS (%.0f, %.0f, %.0f): %@ skull material, %.1f mm from cavity", f[0], f[1], f[2],
+                                shell[i] > 0 ? "INSIDE" : "outside", -cavity[i]))
+                }
+            }
+            step(String(format: "%@ wall thickened to ≥ %.1f mm: %.1f mL added", skull ? "skull" : "head", o.minWallMM, Double(thickened) * g.voxelVolume / 1000))
 
-            if o.eyes {
+            if o.eyes && !skull {
                 var elog: [String] = []
                 eyes = EyeFinder.find(v, smoothed: s, head: headMask, brain: brain, darkThreshold: tBrain, verbose: o.verbose, log: &elog)
                 elog.forEach(step)
@@ -169,7 +236,8 @@ public enum PrintKit {
             step(String(format: "head split at S %.1f mm", zc))
             undercut = undercutVolumes(cavity: cavity, v, splitZ: zc)
             if let u = undercut { step(String(format: "cavity undercuts (not reachable by a straight lift): bowl %.1f mL, cap %.1f mL", u.0, u.1)) }
-            for (name, sign) in [("head-top", 1.0), ("head-bottom", -1.0)] {
+            let prefix = skull ? "skull" : "head"
+            for (name, sign) in [("\(prefix)-top", 1.0), ("\(prefix)-bottom", -1.0)] {
                 var f = [Float](repeating: 0, count: g.count)
                 for z in 0 ..< v.nz { for y in 0 ..< v.ny { for x in 0 ..< v.nx {
                     let i = v.index(x, y, z)
@@ -179,11 +247,13 @@ public enum PrintKit {
                 guard let crop = Crop(f.map { $0 > 0 ? 1 : 0 }, g, margin: 3) else { continue }
                 let mesh = surface(crop.extract(f), crop.grid, crop: crop, v, keepFraction: 0.05, taubin: o.taubinIterations)
                 let r = MeshReport.analyze(mesh)
-                parts.append(KitPart(name: name, group: "head", color: [0.93, 0.80, 0.72], mesh: mesh, report: r))
+                parts.append(KitPart(name: name, group: "head", color: skull ? [0.92, 0.89, 0.80] : [0.93, 0.80, 0.72], mesh: mesh, report: r))
                 step(String(format: "%@: %.0f mL, %d triangles, watertight %@", name, r.volumeMM3 / 1000, r.triangles, r.isWatertight ? "yes" : "NO"))
             }
-            let wall = minimumWall(headMask: headMask, cavity: cavity, g)
-            step(String(format: "head wall around cavity before thickening: min %.1f mm, 5th percentile %.1f mm", wall.min, wall.p5))
+            if !skull {
+                let wall = minimumWall(headMask: headMask, cavity: cavity, g)
+                step(String(format: "head wall around cavity before thickening: min %.1f mm, 5th percentile %.1f mm", wall.min, wall.p5))
+            }
         }
 
         // Common frame for every part: RAS, assembly centred in x/y and sitting on z = 0.
@@ -271,6 +341,21 @@ public enum PrintKit {
     }
 
     /// Patient S height (mm) of the largest axial cross-section of a mask.
+    /// Opening under the brainstem's lower end (where the cord leaves the skull).
+    static func foramenMagnum(brain: [UInt8], _ v: Volume) -> (center: SIMD2<Double>, radius: Double, topZ: Double)? {
+        var zMin = Double.greatestFiniteMagnitude
+        var pts: [SIMD3<Double>] = []
+        for z in 0 ..< v.nz { for y in 0 ..< v.ny { for x in 0 ..< v.nx where brain[v.index(x, y, z)] != 0 {
+            let p = v.patient(SIMD3(Double(x), Double(y), Double(z)))
+            if p.z < zMin { zMin = p.z }
+            pts.append(p)
+        } } }
+        let low = pts.filter { $0.z < zMin + 6 }
+        guard !low.isEmpty else { return nil }
+        let c = low.reduce(SIMD3<Double>.zero, +) / Double(low.count)
+        return (SIMD2(c.x, c.y), 12, zMin + 8)
+    }
+
     static func widestLevel(_ m: [UInt8], _ v: Volume) -> Double {
         var area: [Int: Int] = [:]
         for z in 0 ..< v.nz { for y in 0 ..< v.ny { for x in 0 ..< v.nx where m[v.index(x, y, z)] != 0 {

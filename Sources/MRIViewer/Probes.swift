@@ -59,13 +59,22 @@ extension Probes {
             }
             let v = try VolumeLoader.load(s)
             let labels = try LabelVolume.read(URL(fileURLWithPath: args[i + 2])).resampled(onto: v)
-            let kit = PrintKit.build(v, labels: labels, options: KitOptions())
+            var kit = PrintKit.build(v, labels: labels, options: KitOptions())
+            // --only <substring>: render just the matching parts (e.g. "skull-bottom").
+            if let k = args.firstIndex(of: "--only"), k + 1 < args.count { kit.parts = kit.parts.filter { $0.name.contains(args[k + 1]) } }
             let explode = args.firstIndex(of: "--explode").flatMap { Double(args[$0 + 1]) } ?? 0.6
             let scene = KitScene.build(kit)
             KitScene.apply(scene, explode: explode, showHead: true)
             let r = SCNRenderer(device: MTLCreateSystemDefaultDevice(), options: nil)
             r.scene = scene.scene
             r.pointOfView = scene.scene.rootNode.childNodes.first { $0.camera != nil }
+            // --view x,y,z: camera position as a multiple of the scene size (SceneKit y-up; anterior = −z).
+            if let k = args.firstIndex(of: "--view"), k + 1 < args.count, let cam = r.pointOfView {
+                let f = args[k + 1].split(separator: ",").compactMap { Double($0) }
+                let (mn, mx) = scene.scene.rootNode.boundingBox
+                let size = max(mx.x - mn.x, mx.y - mn.y, mx.z - mn.z)
+                if f.count == 3 { cam.position = SCNVector3(size * f[0], size * f[1], size * f[2]); cam.look(at: SCNVector3(0, 0, 0)) }
+            }
             let img = r.snapshot(atTime: 0, with: CGSize(width: 1200, height: 900), antialiasingMode: .multisampling4X)
             guard let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) else { return 1 }
             try png.write(to: URL(fileURLWithPath: args[i + 3]))

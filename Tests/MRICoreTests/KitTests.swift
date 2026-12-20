@@ -87,7 +87,7 @@ final class KitTests: XCTestCase {
 
     func testPrintKitOnPhantom() throws {
         let v = try phantom()
-        let r = PrintKit.build(v, labels: phantomLabels(v), options: KitOptions())
+        let r = PrintKit.build(v, labels: phantomLabels(v), options: headKit())
         let names = Set(r.parts.map(\.name))
         for n in ["left-frontal", "left-parietal", "left-temporal", "left-occipital", "right-frontal", "right-parietal",
                   "right-temporal", "right-occipital", "cerebellum", "brainstem", "head-top", "head-bottom", "eye-left", "eye-right"] {
@@ -133,9 +133,34 @@ final class KitTests: XCTestCase {
 
     func contains(_ m: Mesh, _ p: SIMD3<Float>) -> Bool { MeshOps.contains(m, p) }
 
-    func testEyesSitInFrontOpeningSockets() throws {
+    func headKit() -> KitOptions { var o = KitOptions(); o.shell = .head; return o }
+
+    func testSkullShellHoldsBrainWithoutFace() throws {
         let v = try phantom()
         let r = PrintKit.build(v, labels: phantomLabels(v), options: KitOptions())
+        let skull = r.parts.filter { $0.group == "head" }
+        XCTAssertEqual(skull.map(\.name).sorted(), ["skull-bottom", "skull-top"])
+        XCTAssertTrue(r.parts.allSatisfy { $0.group != "eye" }, "skull kit has no eyeball parts")
+        for p in skull { XCTAssertTrue(p.report.isWatertight, "\(p.name) not watertight") }
+        let brain = r.parts.filter { $0.group == "brain" }
+        let brainVerts = brain.flatMap { $0.mesh.vertices }
+        let sample = stride(from: 0, to: brainVerts.count, by: max(1, brainVerts.count / 300)).map { brainVerts[$0] }
+        XCTAssertEqual(sample.filter { p in skull.contains { contains($0.mesh, p) } }.count, 0, "brain intersects skull")
+        // No face: every skull vertex lies within maxShell (+ smoothing slack) of some brain vertex. The phantom's
+        // nose tip is ~30 mm in front of the brain, so a face would fail this.
+        let bv = stride(from: 0, to: brainVerts.count, by: max(1, brainVerts.count / 4000)).map { brainVerts[$0] }
+        let sv = skull.flatMap { $0.mesh.vertices }
+        let probe = stride(from: 0, to: sv.count, by: max(1, sv.count / 400)).map { sv[$0] }
+        let far = probe.map { p in bv.map { simd_length($0 - p) }.min()! }.max()!
+        XCTAssertLessThan(far, KitOptions().maxShellMM + 6, "skull reaches \(far) mm from the brain")
+        // Volume sanity: a shell, much smaller than a solid head.
+        let vol = skull.map { $0.report.volumeMM3 }.reduce(0, +) / 1000
+        XCTAssertGreaterThan(vol, 150); XCTAssertLessThan(vol, 1200)
+    }
+
+    func testEyesSitInFrontOpeningSockets() throws {
+        let v = try phantom()
+        let r = PrintKit.build(v, labels: phantomLabels(v), options: headKit())
         let eyes = r.parts.filter { $0.group == "eye" }
         XCTAssertEqual(eyes.count, 2)
         let head = r.parts.filter { $0.group == "head" }.map(\.mesh)

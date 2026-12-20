@@ -290,8 +290,13 @@ struct KitInspector: View {
                     .help("Basal ganglia + thalamus, hippocampus + amygdala and the ventricles as separate inner pieces")
             }
             Section("Head") {
-                Toggle("Head shell", isOn: $store.kitOptions.head)
-                Toggle("Eyeballs", isOn: $store.kitOptions.eyes).disabled(!store.kitOptions.head)
+                Toggle("Shell", isOn: $store.kitOptions.head)
+                Picker("Shell", selection: $store.kitOptions.shell) {
+                    Text("Skull (no face)").tag(ShellStyle.skull)
+                    Text("Head (skin, with face)").tag(ShellStyle.head)
+                }
+                .pickerStyle(.segmented).labelsHidden().disabled(!store.kitOptions.head)
+                Toggle("Eyeballs", isOn: $store.kitOptions.eyes).disabled(!store.kitOptions.head || store.kitOptions.shell == .skull)
                 Stepper(value: $store.kitOptions.cavityClearanceMM, in: 0.2 ... 3, step: 0.1) {
                     LabeledContent("Brain clearance", value: String(format: "%.1f mm", store.kitOptions.cavityClearanceMM))
                 }
