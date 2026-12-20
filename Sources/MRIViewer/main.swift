@@ -49,6 +49,9 @@ enum LaunchOptions {
     }
 }
 
+if CommandLine.arguments.contains("--render-stl") {
+    exit(Probes.renderSTL(CommandLine.arguments))
+}
 if CommandLine.arguments.contains("--render-kit") {
     exit(Probes.renderKit(CommandLine.arguments))
 }

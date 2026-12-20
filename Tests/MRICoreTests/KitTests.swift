@@ -135,9 +135,31 @@ final class KitTests: XCTestCase {
 
     func headKit() -> KitOptions { var o = KitOptions(); o.shell = .head; return o }
 
+    func testStandCradlesBrain() throws {
+        let v = try phantom()
+        let r = PrintKit.build(v, labels: phantomLabels(v), options: KitOptions()) // stand is the default
+        let stands = r.parts.filter { $0.name == "stand" }
+        XCTAssertEqual(stands.count, 1)
+        let st = stands[0]
+        XCTAssertTrue(st.report.isWatertight)
+        // Flat bottom: the stand is the lowest part and many vertices lie on its base plane.
+        let b = MeshOps.bounds(st.mesh)!
+        XCTAssertEqual(b.min.z, 0, accuracy: 0.01)
+        let onBase = st.mesh.vertices.filter { $0.z < 0.3 }.count
+        XCTAssertGreaterThan(onBase, 1000)
+        // Brain nests without intersecting, and sits low in the stand (its bottom is below the stand's top).
+        let brain = r.parts.filter { $0.group == "brain" }
+        let bv = brain.flatMap { $0.mesh.vertices }
+        let sample = stride(from: 0, to: bv.count, by: max(1, bv.count / 300)).map { bv[$0] }
+        XCTAssertEqual(sample.filter { contains(st.mesh, $0) }.count, 0, "brain intersects the stand")
+        let brainBottom = bv.map(\.z).min()!
+        XCTAssertLessThan(brainBottom, b.max.z - 5)
+    }
+
     func testSkullShellHoldsBrainWithoutFace() throws {
         let v = try phantom()
-        let r = PrintKit.build(v, labels: phantomLabels(v), options: KitOptions())
+        var so = KitOptions(); so.shell = .skull
+        let r = PrintKit.build(v, labels: phantomLabels(v), options: so)
         let skull = r.parts.filter { $0.group == "head" }
         XCTAssertEqual(skull.map(\.name).sorted(), ["skull-bottom", "skull-top"])
         XCTAssertTrue(r.parts.allSatisfy { $0.group != "eye" }, "skull kit has no eyeball parts")

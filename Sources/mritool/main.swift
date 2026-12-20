@@ -35,8 +35,11 @@ USAGE
       Multi-part print kit from a FastSurfer label map: 8 lobes, cerebellum, brainstem,
       head shell split horizontally (brain nests inside) and eyeballs. All parts share one frame.
       --deep              deep structures as extra pieces   --no-head  --no-eyes
-      --shell S           skull (cranium, no face; default) | head (skin, with face and eyes)
+      --shell S           stand (oval display stand with the brain's indent; default)
+                          | skull (cranium, no face) | head (skin, with face and eyes)
+      --stand-depth MM    stand: how deep the brain sinks in (default: auto, one connected cradle)
       --bone-factor F     skull: tissue/bone cutoff × air threshold (2.0)
+      --skull-closing MM  skull: bridge fissure grooves on the outside with this ball radius (12; 0 = off)
       --clearance MM      brain-to-cavity gap (default 1.0) --gap MM   part-to-part gap (0.2)
       --split MM          head cut height (patient S mm; default: brain's widest level)
       --min-wall MM       thicken the shell where thinner than this around the cavity (3.0)
@@ -250,7 +253,9 @@ case "kit":
     if flag("--no-head") { o.head = false }
     if flag("--no-eyes") { o.eyes = false }
     if let b = option("--bone-factor"), let f = Float(b) { o.boneFactor = f }
-    if let sh = option("--shell") { guard let st = ShellStyle(rawValue: sh) else { fail("--shell must be skull or head") }; o.shell = st }
+    if let b = option("--stand-depth"), let f = Double(b) { o.stand.depthMM = f }
+    if let b = option("--skull-closing"), let f = Float(b) { o.skullClosingMM = f }
+    if let sh = option("--shell") { guard let st = ShellStyle(rawValue: sh) else { fail("--shell must be stand, skull or head") }; o.shell = st }
     if let c = option("--clearance") { o.cavityClearanceMM = Float(c) ?? o.cavityClearanceMM }
     if let c = option("--gap") { o.partGapMM = Float(c) ?? o.partGapMM }
     if let c = option("--split") { o.headSplitMM = Double(c) }
@@ -382,7 +387,7 @@ case "kit-check":
     do {
         let files = try FileManager.default.contentsOfDirectory(atPath: dir).filter { $0.hasSuffix(".stl") }.sorted()
         let load = { (f: String) in try STL.read(URL(fileURLWithPath: dir).appendingPathComponent(f)) }
-        let isShell = { (f: String) in f.contains("head") || f.contains("skull") }
+        let isShell = { (f: String) in f.contains("head") || f.contains("skull") || f.contains("stand") }
         let head = try files.filter(isShell).map(load)
         // How far the shell reaches from the brain: a skull shell should stay within ~maxShell mm (no face).
         let brainFiles = files.filter { !isShell($0) && !$0.contains("eye") }
@@ -404,6 +409,73 @@ case "kit-check":
             }
             print(line)
         }
+    } catch { fail("\(error)") }
+
+case "coverage":
+    // Does each series cover the lower face/jaw? Per 10 mm height band: tissue area in the front half of the
+    // head (anterior of the head's y-centre) and how much of it touches the field-of-view edge. Numbers only.
+    guard let dir = positional(0) else { fail(usage) }
+    let all = scanSeries(dir)
+    for (si, s) in all.enumerated() {
+        guard let v = try? VolumeLoader.load(s) else { continue }
+        let g = Grid(v)
+        let sm = Filters.gaussian(v.data, g, sigmaMM: 1)
+        let t = ModelBuilder.airTissueThreshold(sm)
+        let m = Filters.largestComponent(Filters.threshold(sm, t), g)
+        var yc = 0.0, n = 0.0
+        for z in Swift.stride(from: 0, to: v.nz, by: 2) { for y in Swift.stride(from: 0, to: v.ny, by: 2) { for x in Swift.stride(from: 0, to: v.nx, by: 2) where m[v.index(x, y, z)] != 0 {
+            yc += v.patient(SIMD3(Double(x), Double(y), Double(z))).y; n += 1 } } }
+        yc /= max(1, n)
+        var area: [Int: Double] = [:], edge: [Int: Double] = [:]
+        let va = g.voxelVolume / 10 // mm³ per voxel → cm² per 10 mm band
+        for z in 0 ..< v.nz { for y in 0 ..< v.ny { for x in 0 ..< v.nx where m[v.index(x, y, z)] != 0 {
+            let p = v.patient(SIMD3(Double(x), Double(y), Double(z)))
+            guard p.y < yc else { continue }
+            let b = Int(floor(p.z / 10))
+            area[b, default: 0] += va / 100
+            if x == 0 || y == 0 || z == 0 || x == v.nx - 1 || y == v.ny - 1 || z == v.nz - 1 { edge[b, default: 0] += va / 100 }
+        } } }
+        print("series \(si) \(s.description) \(v.nx)x\(v.ny)x\(v.nz):")
+        for b in area.keys.sorted() where b <= 0 {
+            print(String(format: "   S %4d..%4d mm: front tissue %6.1f cm², at FOV edge %5.1f cm²", b * 10, b * 10 + 10, area[b]!, edge[b] ?? 0))
+        }
+    }
+
+case "bone-candidates":
+    // Feasibility probe for facial bones: mesh of tissue that is dark like bone on T1 but not air, at least
+    // --depth mm (3) under the skin so no skin/face surface can appear, outside the brain cavity.
+    // Writes an STL (for a skull-only render) and prints volumes per height band.
+    guard let dir = positional(0), let labelsPath = positional(1), let out = positional(2) else { fail(usage) }
+    let (_, s) = pickSeries(scanSeries(dir))
+    do {
+        let v = try VolumeLoader.load(s)
+        let g = Grid(v)
+        let sm1 = Filters.gaussian(v.data, g, sigmaMM: 1)
+        let tAir = ModelBuilder.airTissueThreshold(sm1)
+        var ho = ModelOptions(); ho.mode = .head
+        var hl: [String] = []
+        let head = ModelBuilder.segment(v, smoothed: sm1, options: ho, threshold: tAir, log: &hl)
+        let lab = try LabelVolume.read(URL(fileURLWithPath: labelsPath)).resampled(onto: v)
+        let brain = Filters.fillHoles(Filters.largestComponent(lab.map { Anatomy.isBrain($0) ? UInt8(1) : 0 }, g), g)
+        let nearBrain = Filters.dilate(brain, g, radiusMM: 1.5)
+        let depth = Filters.distanceSquared(head, g, to: 0, outsideIsTarget: true).map { $0.squareRoot() }
+        let s05 = Filters.gaussian(v.data, g, sigmaMM: 0.5)
+        let minDepth = Float(option("--depth").flatMap(Double.init) ?? 3)
+        let lo = Float(option("--air").flatMap(Double.init) ?? 0.75) * tAir, hi = Float(option("--bone").flatMap(Double.init) ?? 2.0) * tAir
+        var m = [UInt8](repeating: 0, count: g.count)
+        for i in 0 ..< g.count where head[i] != 0 && nearBrain[i] == 0 && depth[i] >= minDepth && s05[i] >= lo && s05[i] < hi { m[i] = 1 }
+        var band: [Int: Int] = [:]
+        for z in 0 ..< v.nz { for y in 0 ..< v.ny { for x in 0 ..< v.nx where m[v.index(x, y, z)] != 0 {
+            band[Int(floor(v.patient(SIMD3(Double(x), Double(y), Double(z))).z / 20)), default: 0] += 1 } } }
+        for b in band.keys.sorted() { print(String(format: "S %4d..%4d mm: bone-like %.1f mL", b * 20, b * 20 + 20, Double(band[b]!) * g.voxelVolume / 1000)) }
+        let field = Filters.gaussian(m.map { Float($0) }, g, sigmaMM: 0.6)
+        var mesh = Isosurface.extract(field, g, iso: 0.5, toPatient: { v.patient($0) }, flipWinding: v.handedness < 0)
+        MeshOps.dropSmallComponents(&mesh, fraction: 0.002)
+        MeshOps.taubinSmooth(&mesh, iterations: 10)
+        MeshOps.lpsToPrintFrame(&mesh)
+        MeshOps.placeOnBuildPlate(&mesh)
+        try STL.write(mesh, to: URL(fileURLWithPath: out))
+        print("wrote \(mesh.triangleCount) triangles")
     } catch { fail("\(error)") }
 
 case "check-stl":

@@ -2,6 +2,8 @@ import Foundation
 import simd
 
 public enum ShellStyle: String, CaseIterable, Equatable {
+    /// Flat-bottomed oval display stand with the brain's underside pressed into its top.
+    case stand
     /// Cranium (vault + skull base) from the scan; no face.
     case skull
     /// Skin surface of the whole head, face included.
@@ -10,9 +12,14 @@ public enum ShellStyle: String, CaseIterable, Equatable {
 
 public struct KitOptions: Equatable {
     /// What the brain nests in.
-    public var shell: ShellStyle = .skull
+    public var shell: ShellStyle = .stand
+    /// Stand mode: depth, floor, margin.
+    public var stand = Stand.Options()
     /// Skull mode: keep only material within this distance of the brain cavity (excludes the face).
     public var maxShellMM: Float = 12
+    /// Skull mode: radius (mm) of the ball that rolls over the outside, bridging fissure grooves so the outer
+    /// surface is smooth like a real cranium (0 = keep the raw, brain-following surface).
+    public var skullClosingMM: Float = 12
     /// Skull mode: soft tissue is anything brighter than this × the air/tissue threshold; bone is darker.
     /// 2.0 sits between the dark bone band (median ≈ 1.4×) and scalp/muscle/fat (≥ 2.7×) on T1 MPRAGE.
     public var boneFactor: Float = 2.0
@@ -124,7 +131,20 @@ public enum PrintKit {
         var eyes: [EyeballEstimate] = []
         var split: Double?
         var undercut: (Double, Double)?
-        if o.head {
+        if o.head && o.shell == .stand {
+            // 4a. Stand: oval plinth with the brain's underside as an indent. A slightly stronger blur than the
+            // shells use: the nearly flat underside otherwise shows voxel terraces in the indent.
+            let solid = outer.map { $0 > 0 ? UInt8(1) : 0 }
+            let cavity = Fields.offset(Fields.smoothMaskField(solid, g, blurMM: 1.2), by: o.cavityClearanceMM + Float(0.5 * min(g.sx, g.sy, g.sz)))
+            if let st = Stand.build(v, cavity: cavity, brain: solid, options: o.stand, taubin: o.taubinIterations) {
+                st.log.forEach(step)
+                var mesh = st.mesh
+                MeshOps.removeDegenerate(&mesh)
+                let r = MeshReport.analyze(mesh)
+                parts.append(KitPart(name: "stand", group: "head", color: [0.80, 0.82, 0.86], mesh: mesh, report: r))
+                step(String(format: "stand: %.0f mL, %d triangles, watertight %@", r.volumeMM3 / 1000, r.triangles, r.isWatertight ? "yes" : "NO"))
+            }
+        } else if o.head {
             // 4. Head: solid skin surface minus the brain cavity (+ eye sockets), cut horizontally.
             var hlog: [String] = []
             var ho = ModelOptions(); ho.mode = .head
@@ -148,7 +168,22 @@ public enum PrintKit {
                 }
                 let sk = SkullShell.outerSkull(v, raw: v.data, headMask: headMask, cavity: cavity, airThreshold: auto.head, boneFactor: o.boneFactor)
                 sk.log.forEach(step)
-                let env = Fields.smoothMaskField(sk.outerMask, g, blurMM: 1.2)
+                let env0 = Fields.smoothMaskField(sk.outerMask, g, blurMM: 1.2)
+                // A real skull's outside is smooth and convex: it bridges the brain's fissures (between the
+                // hemispheres, around the temporal poles, above the cerebellum). Without this the shell is just
+                // an inflated brain. Close the outer solid with a large ball, then smooth it.
+                var outerSolid = [UInt8](repeating: 0, count: g.count)
+                for i in 0 ..< g.count where max(min(env0[i], cavity[i] + o.maxShellMM), cavity[i] + o.minWallMM) > 0 { outerSolid[i] = 1 }
+                var env = env0
+                var limit = o.maxShellMM
+                if o.skullClosingMM > 0 {
+                    let closed = Filters.fillHoles(Filters.erode(Filters.dilate(outerSolid, g, radiusMM: Double(o.skullClosingMM)), g, radiusMM: Double(o.skullClosingMM)), g)
+                    var added = 0
+                    for i in 0 ..< g.count where closed[i] != 0 && outerSolid[i] == 0 { added += 1 }
+                    step(String(format: "skull: outer surface closed with a %.0f mm ball — %.0f mL of fissure grooves bridged", o.skullClosingMM, Double(added) * g.voxelVolume / 1000))
+                    env = Fields.smoothMaskField(closed, g, blurMM: 2.0)
+                    limit = o.maxShellMM + o.skullClosingMM // the closing may only bridge, never reach for the face
+                }
                 let w = SkullShell.wallStats(envelope: sk.outerMask, cavity: cavity, g, maxShellMM: o.maxShellMM)
                 step(String(format: "skull envelope distance from cavity (bone + CSF): 5th pct %.1f, median %.1f, 95th pct %.1f mm", w.p5, w.median, w.p95))
                 let foramen = foramenMagnum(brain: solid, v)
@@ -163,8 +198,8 @@ public enum PrintKit {
                     let p = v.patient(SIMD3(Double(x), Double(y), Double(z)))
                     var eyeHole = -Float.greatestFiniteMagnitude
                     for e in orbitEyes where orbitEyes.count == 2 { eyeHole = max(eyeHole, Float(e.radius + 1.5 - simd_length(p - e.center))) }
-                    let outerSkull = max(min(env[i], cavity[i] + o.maxShellMM), cavity[i] + o.minWallMM)
-                    if min(env[i], cavity[i] + o.maxShellMM) <= 0 && outerSkull > 0 { thickened += 1 }
+                    let outerSkull = max(min(env[i], cavity[i] + limit), cavity[i] + o.minWallMM)
+                    if min(env[i], cavity[i] + limit) <= 0 && outerSkull > 0 { thickened += 1 }
                     // Eye sockets are dents, never windows: a minWall layer around the cavity always remains
                     // (that's the orbital roof). Only the foramen magnum opens into the cavity.
                     let wall = min(cavity[i] + o.minWallMM, -cavity[i])

@@ -292,11 +292,12 @@ struct KitInspector: View {
             Section("Head") {
                 Toggle("Shell", isOn: $store.kitOptions.head)
                 Picker("Shell", selection: $store.kitOptions.shell) {
+                    Text("Stand").tag(ShellStyle.stand)
                     Text("Skull (no face)").tag(ShellStyle.skull)
-                    Text("Head (skin, with face)").tag(ShellStyle.head)
+                    Text("Head (face)").tag(ShellStyle.head)
                 }
                 .pickerStyle(.segmented).labelsHidden().disabled(!store.kitOptions.head)
-                Toggle("Eyeballs", isOn: $store.kitOptions.eyes).disabled(!store.kitOptions.head || store.kitOptions.shell == .skull)
+                Toggle("Eyeballs", isOn: $store.kitOptions.eyes).disabled(!store.kitOptions.head || store.kitOptions.shell != .head)
                 Stepper(value: $store.kitOptions.cavityClearanceMM, in: 0.2 ... 3, step: 0.1) {
                     LabeledContent("Brain clearance", value: String(format: "%.1f mm", store.kitOptions.cavityClearanceMM))
                 }
