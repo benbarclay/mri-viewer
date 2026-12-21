@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import ImageIO
 import MRICore
+import SceneKit
 import UniformTypeIdentifiers
 
 /// Headless and in-app verification probes. They print numbers, never patient data.
@@ -43,6 +44,76 @@ enum Probes {
             print("error: \(error)")
             return 1
         }
+    }
+}
+
+extension Probes {
+    /// `MRIViewer --render-stl <in.stl> <out.png> [--view x,y,z]` — offscreen shaded render of one mesh.
+    static func renderSTL(_ args: [String]) -> Int32 {
+        guard let i = args.firstIndex(of: "--render-stl"), i + 2 < args.count else { print("usage: --render-stl <in.stl> <out.png>"); return 2 }
+        do {
+            var m = try STL.read(URL(fileURLWithPath: args[i + 1]))
+            if let b = MeshOps.bounds(m) { let c = (b.min + b.max) / 2; for k in m.vertices.indices { m.vertices[k] -= c } }
+            let scene = SCNScene()
+            let bone = NSColor(calibratedRed: 0.92, green: 0.89, blue: 0.80, alpha: 1)
+            let node = SCNNode(geometry: MeshScene.geometry(m, color: bone))
+            node.eulerAngles = SCNVector3(-CGFloat.pi / 2, 0, 0) // z-up → y-up; anterior (+y) → −z
+            scene.rootNode.addChildNode(node)
+            let (mn, mx) = node.boundingBox
+            let ext: [CGFloat] = [mx.x - mn.x, mx.y - mn.y, mx.z - mn.z]
+            let size: CGFloat = ext.max()!
+            let cam = SCNNode(); cam.camera = SCNCamera(); cam.camera?.zFar = Double(size) * 10
+            var f: [Double] = [0, 0.2, -1.8]
+            if let k = args.firstIndex(of: "--view"), k + 1 < args.count { let q = args[k + 1].split(separator: ",").compactMap { Double($0) }; if q.count == 3 { f = q } }
+            cam.position = SCNVector3(size * CGFloat(f[0]), size * CGFloat(f[1]), size * CGFloat(f[2]))
+            cam.look(at: SCNVector3(0, 0, 0))
+            scene.rootNode.addChildNode(cam)
+            let light = SCNNode(); light.light = SCNLight(); light.light?.type = .directional; light.eulerAngles = SCNVector3(-0.6, -0.5, 0)
+            cam.addChildNode(light)
+            let amb = SCNNode(); amb.light = SCNLight(); amb.light?.type = .ambient; amb.light?.intensity = 300; scene.rootNode.addChildNode(amb)
+            let r = SCNRenderer(device: MTLCreateSystemDefaultDevice(), options: nil)
+            r.scene = scene; r.pointOfView = cam
+            let img = r.snapshot(atTime: 0, with: CGSize(width: 1000, height: 1000), antialiasingMode: .multisampling4X)
+            guard let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) else { return 1 }
+            try png.write(to: URL(fileURLWithPath: args[i + 2]))
+            print("rendered \(m.triangleCount) triangles → \(args[i + 2])")
+            return 0
+        } catch { print("error: \(error)"); return 1 }
+    }
+
+    /// `MRIViewer --render-kit <phantom-dir> <labels> <out.png> [--explode 0.6]` — offscreen render of the
+    /// kit preview scene (phantom only), to check the 3D preview without a window.
+    static func renderKit(_ args: [String]) -> Int32 {
+        guard let i = args.firstIndex(of: "--render-kit"), i + 3 < args.count else { print("usage: --render-kit <dir> <labels> <out.png>"); return 2 }
+        do {
+            let s = try SeriesScanner.scan(directory: URL(fileURLWithPath: args[i + 1]))[0]
+            guard s.description.hasPrefix("PHANTOM") || args.contains("--allow-non-phantom") else {
+                print("refusing: not a synthetic phantom series"); return 3
+            }
+            let v = try VolumeLoader.load(s)
+            let labels = try LabelVolume.read(URL(fileURLWithPath: args[i + 2])).resampled(onto: v)
+            var kit = PrintKit.build(v, labels: labels, options: KitOptions())
+            // --only <substring>: render just the matching parts (e.g. "skull-bottom").
+            if let k = args.firstIndex(of: "--only"), k + 1 < args.count { kit.parts = kit.parts.filter { $0.name.contains(args[k + 1]) } }
+            let explode = args.firstIndex(of: "--explode").flatMap { Double(args[$0 + 1]) } ?? 0.6
+            let scene = KitScene.build(kit)
+            KitScene.apply(scene, explode: explode, showHead: true)
+            let r = SCNRenderer(device: MTLCreateSystemDefaultDevice(), options: nil)
+            r.scene = scene.scene
+            r.pointOfView = scene.scene.rootNode.childNodes.first { $0.camera != nil }
+            // --view x,y,z: camera position as a multiple of the scene size (SceneKit y-up; anterior = −z).
+            if let k = args.firstIndex(of: "--view"), k + 1 < args.count, let cam = r.pointOfView {
+                let f = args[k + 1].split(separator: ",").compactMap { Double($0) }
+                let (mn, mx) = scene.scene.rootNode.boundingBox
+                let size = max(mx.x - mn.x, mx.y - mn.y, mx.z - mn.z)
+                if f.count == 3 { cam.position = SCNVector3(size * f[0], size * f[1], size * f[2]); cam.look(at: SCNVector3(0, 0, 0)) }
+            }
+            let img = r.snapshot(atTime: 0, with: CGSize(width: 1200, height: 900), antialiasingMode: .multisampling4X)
+            guard let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) else { return 1 }
+            try png.write(to: URL(fileURLWithPath: args[i + 3]))
+            print("rendered \(kit.parts.count) parts → \(args[i + 3])")
+            return 0
+        } catch { print("error: \(error)"); return 1 }
     }
 }
 
@@ -91,6 +162,50 @@ enum UIProbe {
             let overlayOK = store.overlay == .model && m.mask != nil
             print("probe: model overlay active: \(overlayOK)")
             finish(m.report.isWatertight ? 0 : 1, "probe: done in \(String(format: "%.1f", Date().timeIntervalSince(started))) s")
+        default:
+            break
+        }
+    }
+}
+
+/// `--open <dir> --labels <file> --kit-probe [--stay]`: loads a label map, builds the print kit through
+/// the real store, prints the part summary and exits (or stays open with `--stay`, for screenshots).
+@MainActor
+enum KitProbe {
+    static var timer: Timer?
+    static var phase = 0
+    static var started = Date()
+
+    static func start(_ store: ViewerStore, labels: String, stay: Bool) {
+        started = Date()
+        store.panelMode = .kit
+        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in
+            MainActor.assumeIsolated { tick(store, labels: labels, stay: stay) }
+        }
+    }
+
+    static func tick(_ store: ViewerStore, labels: String, stay: Bool) {
+        if Date().timeIntervalSince(started) > 300 { print("WARN kit probe timed out in phase \(phase)"); exit(1) }
+        if let e = store.errorText { print("WARN error: \(e)"); exit(1) }
+        switch phase {
+        case 0:
+            guard store.volume != nil else { return }
+            store.loadLabels(URL(fileURLWithPath: labels), source: "probe")
+            phase = 1
+        case 1:
+            guard store.labels != nil, store.regionMap != nil else { return }
+            let regions = Set(store.regionMap!.filter { $0 != 0 })
+            print("kit probe: labels loaded, \(regions.count) regions on the overlay")
+            store.buildKit()
+            phase = 2
+        case 2:
+            guard let k = store.kit, !store.isBuildingKit else { return }
+            for p in k.parts {
+                print(String(format: "kit probe: %@ %.0f mL watertight %@", p.name, p.report.volumeMM3 / 1000, p.report.isWatertight ? "yes" : "NO"))
+            }
+            timer?.invalidate()
+            if stay { store.explode = 0.6; phase = 3; return }
+            exit(k.parts.allSatisfy { $0.report.isWatertight } ? 0 : 1)
         default:
             break
         }
