@@ -37,7 +37,8 @@ USAGE
       --deep              deep structures as extra pieces   --no-head  --no-eyes
       --shell S           stand (oval display stand with the brain's indent; default)
                           | skull (cranium, no face) | head (skin, with face and eyes)
-      --stand-depth MM    stand: how deep the brain sinks in (default: auto, one connected cradle)
+      --stand-depth MM    stand: bowl thickness (default: thinnest that holds every part)
+      --stand-tilt DEG    stand: nose-down tilt of the brain (default: flattest underside)
       --bone-factor F     skull: tissue/bone cutoff × air threshold (2.0)
       --skull-closing MM  skull: bridge fissure grooves on the outside with this ball radius (12; 0 = off)
       --clearance MM      brain-to-cavity gap (default 1.0) --gap MM   part-to-part gap (0.2)
@@ -254,6 +255,7 @@ case "kit":
     if flag("--no-eyes") { o.eyes = false }
     if let b = option("--bone-factor"), let f = Float(b) { o.boneFactor = f }
     if let b = option("--stand-depth"), let f = Double(b) { o.stand.depthMM = f }
+    if let b = option("--stand-tilt"), let f = Double(b) { o.stand.pitchDeg = f }
     if let b = option("--skull-closing"), let f = Float(b) { o.skullClosingMM = f }
     if let sh = option("--shell") { guard let st = ShellStyle(rawValue: sh) else { fail("--shell must be stand, skull or head") }; o.shell = st }
     if let c = option("--clearance") { o.cavityClearanceMM = Float(c) ?? o.cavityClearanceMM }
@@ -476,6 +478,24 @@ case "bone-candidates":
         MeshOps.placeOnBuildPlate(&mesh)
         try STL.write(mesh, to: URL(fileURLWithPath: out))
         print("wrote \(mesh.triangleCount) triangles")
+    } catch { fail("\(error)") }
+
+case "stability":
+    // Static equilibrium of the assembled brain parts resting in the stand (or skull/head bottom) of a kit folder.
+    guard let dir = positional(0) else { fail(usage) }
+    do {
+        let files = try FileManager.default.contentsOfDirectory(atPath: dir).filter { $0.hasSuffix(".stl") }.sorted()
+        let load = { (f: String) in try STL.read(URL(fileURLWithPath: dir).appendingPathComponent(f)) }
+        guard let sf = files.first(where: { $0.contains("stand") || $0.contains("bottom") }) else { fail("no stand / bottom shell in \(dir)") }
+        let parts = try files.filter { !$0.contains("stand") && !$0.contains("skull") && !$0.contains("head") && !$0.contains("eye") }
+            .map { SupportCheck.Body(name: String($0.dropLast(4)), mesh: try load($0)) }
+        let mu = option("--mu").flatMap(Double.init) ?? 0.1
+        let r = SupportCheck.analyze(parts: parts, support: try load(sf), mu: mu)
+        print(String(format: "support: %@, μ = %.2f, assembly settled %.2f mm onto it", sf, mu, SupportCheck.settledDrop))
+        r.lines.forEach { print($0) }
+        SupportCheck.debugLines.forEach { print($0) }
+        print(r.held ? "HELD: every part is balanced and the underside parts rest on the stand"
+                     : (r.stable ? "NOT HELD: balanced, but some underside parts only rest on other parts" : String(format: "UNSTABLE: worst residual %.3f", r.worst)))
     } catch { fail("\(error)") }
 
 case "check-stl":

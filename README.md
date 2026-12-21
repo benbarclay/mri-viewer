@@ -106,7 +106,7 @@ The parts:
 | left/right frontal, parietal, temporal, occipital | DKT cortical parcels per lobe (cingulate split front/back, insula with temporal); white matter is assigned to the nearest lobe in the same hemisphere |
 | cerebellum, brainstem | aseg cerebellum; brainstem + ventral diencephalon, cord trimmed for a flat base |
 | deep pieces (optional) | basal ganglia + thalamus, hippocampus + amygdala (per side), ventricle cast |
-| stand (default) | flat-bottomed oval cylinder (brain footprint + 8 mm) whose top holds the brain's underside (+1 mm clearance), swept straight up so the brain lifts in and out with no undercuts; depth is chosen automatically as the shallowest at which the indent is one connected cradle from the frontal lobes to the cerebellum (+3 mm) |
+| stand (default) | a smooth bowl (elliptic paraboloid fitted under the brain, clean elliptical rim) lifted 10 mm off the table on three slightly conical legs with rounded feet. The brain's underside (+0.5 mm clearance) is cut into the bowl, swept straight up so there are no undercuts. The brain is tilted nose-down (automatically, to make its underside flattest) so the bowl reaches the frontal lobes as well as the cerebellum. The bowl's thickness is raised until a **support check** passes (see below) |
 | skull top / skull bottom (`--shell skull`) | the cranium: skull envelope from the scan minus a cavity matching the brain (+1 mm clearance), kept only within 12 mm of the brain so the face is never included; foramen-magnum opening under the brainstem; eye sockets carved as dents; walls ≥ 3 mm; cut at the brain's widest level so the brain drops into the bowl |
 | head top / head bottom (`--shell head`) | the skin surface instead, face included, same cavity and cut |
 | eyes (head shell only) | detected vitreous/orbital-fat spheres, with sockets that open to the front |
@@ -114,6 +114,13 @@ The parts:
 Neighbouring brain parts are separated by a 0.2 mm gap. The outer brain surface follows the scan
 intensity, and the cuts between parts follow the segmentation.
 
+- **Support check** (`mritool stability <kit-dir>`): the assembled parts are treated as loose rigid
+  bodies under gravity. Contacts can only push, only from below (normal within 60° of vertical, so
+  parts can't be "held" by wedging between neighbours), and only within a friction cone of μ = 0.1
+  (conservative for PLA on PLA). The assembly first settles onto the stand. It passes when non-negative
+  contact forces exist that balance force and torque on every part at once (non-negative least
+  squares), *and* every part with underside that has no other part beneath it (frontal and temporal
+  lobes, cerebellum, brainstem) rests on the stand itself. The tripod's tipping margin is reported too.
 - **Why the skull has no face:** on T1 MRI, bone, air and tendons are all nearly black, and a
   child's jaw is thin. A probe of this kind of scan (`mritool bone-candidates`) gave scattered
   fragments rather than a mandible or cheekbones, so the facial skeleton can't be extracted

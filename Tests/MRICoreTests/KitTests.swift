@@ -135,25 +135,30 @@ final class KitTests: XCTestCase {
 
     func headKit() -> KitOptions { var o = KitOptions(); o.shell = .head; return o }
 
-    func testStandCradlesBrain() throws {
+    func testStandHoldsEveryPartOnATripod() throws {
         let v = try phantom()
         let r = PrintKit.build(v, labels: phantomLabels(v), options: KitOptions()) // stand is the default
         let stands = r.parts.filter { $0.name == "stand" }
         XCTAssertEqual(stands.count, 1)
         let st = stands[0]
         XCTAssertTrue(st.report.isWatertight)
-        // Flat bottom: the stand is the lowest part and many vertices lie on its base plane.
+        // Three feet on the table (z = 0), clearly apart, and nothing else touching it.
         let b = MeshOps.bounds(st.mesh)!
-        XCTAssertEqual(b.min.z, 0, accuracy: 0.01)
-        let onBase = st.mesh.vertices.filter { $0.z < 0.3 }.count
-        XCTAssertGreaterThan(onBase, 1000)
-        // Brain nests without intersecting, and sits low in the stand (its bottom is below the stand's top).
-        let brain = r.parts.filter { $0.group == "brain" }
-        let bv = brain.flatMap { $0.mesh.vertices }
+        XCTAssertEqual(b.min.z, 0, accuracy: 0.05)
+        let base = st.mesh.vertices.filter { $0.z < 0.3 }.map { SIMD2($0.x, $0.y) }
+        var clusters: [SIMD2<Float>] = []
+        for p in base where clusters.allSatisfy({ simd_length($0 - p) > 15 }) { clusters.append(p) }
+        XCTAssertEqual(clusters.count, 3, "expected three feet on the table")
+        // The bowl is lifted: no stand material below the feet's tops except the legs.
+        XCTAssertTrue(r.log.contains { $0.contains("every brain part is held") }, r.log.filter { $0.contains("stand") }.joined(separator: "\n"))
+        // Independent re-check on the exported geometry.
+        let bodies = r.parts.filter { $0.group == "brain" }.map { SupportCheck.Body(name: $0.name, mesh: $0.mesh) }
+        let check = SupportCheck.analyze(parts: bodies, support: st.mesh)
+        XCTAssertTrue(check.held, check.lines.joined(separator: "\n"))
+        // Brain nests without intersecting the stand.
+        let bv = bodies.flatMap { $0.mesh.vertices }
         let sample = stride(from: 0, to: bv.count, by: max(1, bv.count / 300)).map { bv[$0] }
         XCTAssertEqual(sample.filter { contains(st.mesh, $0) }.count, 0, "brain intersects the stand")
-        let brainBottom = bv.map(\.z).min()!
-        XCTAssertLessThan(brainBottom, b.max.z - 5)
     }
 
     func testSkullShellHoldsBrainWithoutFace() throws {

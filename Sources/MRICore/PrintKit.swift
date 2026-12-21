@@ -132,12 +132,50 @@ public enum PrintKit {
         var split: Double?
         var undercut: (Double, Double)?
         if o.head && o.shell == .stand {
-            // 4a. Stand: oval plinth with the brain's underside as an indent. A slightly stronger blur than the
-            // shells use: the nearly flat underside otherwise shows voxel terraces in the indent.
-            let solid = outer.map { $0 > 0 ? UInt8(1) : 0 }
-            let cavity = Fields.offset(Fields.smoothMaskField(solid, g, blurMM: 1.2), by: o.cavityClearanceMM + Float(0.5 * min(g.sx, g.sy, g.sz)))
-            if let st = Stand.build(v, cavity: cavity, brain: solid, options: o.stand, taubin: o.taubinIterations) {
+            // 4a. Stand: bowl on a tripod. The rim is raised until the assembled brain is held: every part
+            // balanced under gravity (low friction, no wedging) and every part on the brain's underside —
+            // frontal lobes included — resting on the bowl itself.
+            // The indent follows the union of the printed parts exactly (not the slightly larger outer brain
+            // surface, which runs ~1.5 mm further down the cord than the brainstem piece).
+            let solid = positive
+            // + half a voxel: the printed surfaces are sub-voxel and reach up to that far past the voxel-centre mask.
+            let cavity = Fields.offset(Fields.smoothMaskField(solid, g, blurMM: 1.0), by: o.stand.clearanceMM + Float(0.5 * max(g.sx, g.sy, g.sz)))
+            var mass = 0.0, com0 = SIMD3<Double>.zero
+            for p in parts where p.group == "brain" { let (m, c) = SupportCheck.massProperties(p.mesh); mass += m; com0 += m * c }
+            com0 /= max(1e-9, mass)
+            // Tilt: flattest underside between level and 40° nose-down (5° steps).
+            var pitch = Stand.Pitch(deg: o.stand.pitchDeg ?? 0, center: com0)
+            if o.stand.pitchDeg == nil {
+                var best = Double.greatestFiniteMagnitude
+                for d in Swift.stride(from: -10.0, through: 40, by: 5) {
+                    let sp = Stand.undersideSpread(v, brain: solid, pitch: Stand.Pitch(deg: d, center: com0))
+                    if sp < best { best = sp; pitch = Stand.Pitch(deg: d, center: com0) }
+                }
+                step(String(format: "stand: tilt %.0f° nose-down gives the flattest underside (%.0f mm height spread)", pitch.deg, best))
+            }
+            for i in parts.indices where parts[i].group == "brain" { pitch.apply(&parts[i].mesh) }
+            let com = pitch.apply(com0)
+            let bodies = parts.filter { $0.group == "brain" }.map { SupportCheck.Body(name: $0.name, mesh: $0.mesh) }
+            let depths: [Double] = o.stand.depthMM.map { [$0] } ?? Array(Swift.stride(from: 8.0, through: 44, by: 3))
+            var chosen: (Stand.Result, SupportCheck.Result, Double)?
+            for d in depths {
+                guard let st = Stand.build(v, cavity: cavity, brain: solid, thicknessMM: d, centerOfMass: com, pitch: pitch, options: o.stand, taubin: o.taubinIterations) else { break }
+                let check = SupportCheck.analyze(parts: bodies, support: st.mesh)
+                let failing = check.parts.filter { $0.residual > SupportCheck.tolerance || ($0.needsDirectSupport && !$0.directlySupported) }.map(\.name)
+                step(String(format: "stand %.0f mm thick: %@", d, check.held ? "every part held" : "not held — " + failing.joined(separator: ", ")))
+                chosen = (st, check, d)
+                if check.held { break }
+            }
+            if let (st, check, _) = chosen {
                 st.log.forEach(step)
+                check.lines.forEach(step)
+                step(check.held ? "stand: every brain part is held (balanced at μ = 0.1, underside parts rest on the bowl)"
+                                : "stand: WARNING — not every part is held even at the highest rim tried")
+                // Tipping: the brain + stand's centre of mass must lie inside the triangle of the feet.
+                let (sm, sc) = SupportCheck.massProperties(st.mesh)
+                let all = (com * mass + sc * sm) / (mass + sm)
+                step(String(format: "stand: tripod tipping margin %.0f mm (centre of mass inside the triangle of the feet)",
+                            Stand.tripodMargin(st.legFeet, SIMD2(all.x, all.y))))
                 var mesh = st.mesh
                 MeshOps.removeDegenerate(&mesh)
                 let r = MeshReport.analyze(mesh)
